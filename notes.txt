@@ -1,0 +1,119 @@
+• Langfuse has two separate classification systems. One classifies what happened (observation types). The other classifies how
+  good it was (scores).
+
+  1. What Langfuse shows: traces and observations
+
+  A trace is one full request. It contains observations, and each observation has a type:
+
+  ┌────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────────────┐
+  │ Type                                                       │ Meaning                                                    │
+  ├────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+  │ span                                                       │ A generic unit of work with a start and end time           │
+  ├────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+  │ generation                                                 │ A model call. It records model, prompt, output, tokens and │
+  │                                                            │ cost                                                       │
+  ├────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+  │ event                                                      │ A single point in time with no duration                    │
+  ├────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+  │ agent, tool, chain, retriever, embedding, evaluator,       │ Specialized spans that make the UI and filtering clearer   │
+  │ guardrail                                                  │                                                            │
+  └────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────────────┘
+
+  You can also group traces with session (session_id), user (user_id), tags, metadata and environment.
+
+  What your code produces per question:
+  - A trace with a root observation of type span, named chatbot. It comes from @observe(name="chatbot", as_type="span"). Before,
+  the code passed type="function" and tags to the decorator. Now it uses as_type="span", and the tags moved to
+  propagate_attributes.
+  - A nested generation for the bot's answer. It's created automatically because you import openai from langfuse.openai, which
+  wraps the client.
+  - A second nested generation for the judge call, created the same way. It goes through the same client inside ask_bot, so it
+  appears in the same trace.
+  - Attributes: random user_id and session_id, tags shopbot and support, and metadata feature=bot, channel=cli.
+  propagate_attributes copies them to the nested observations. The environment is demo, from your .env.
+
+  2. Evaluation: scores
+
+  A score is a rating attached to a trace, an observation or a session. Every score has a data type:
+
+  ┌─────────────┬────────────────┬───────────────────────────────────┐
+  │ Data type   │ Value          │ Typical use                       │
+  ├─────────────┼────────────────┼───────────────────────────────────┤
+  │ NUMERIC     │ a number       │ length, similarity, 1 to 5 rating │
+  ├─────────────┼────────────────┼───────────────────────────────────┤
+  │ BOOLEAN     │ 0 or 1         │ pass/fail, thumbs up/down         │
+  ├─────────────┼────────────────┼───────────────────────────────────┤
+  │ CATEGORICAL │ a string label │ "good", "neutral", "bad"          │
+  └─────────────┴────────────────┴───────────────────────────────────┘
+
+  Scores also have a source, which says who produced them: API (your code), EVAL (a Langfuse-managed LLM-as-judge evaluator) or
+  ANNOTATION (a person in the UI).
+
+  Scores you created:
+
+  ┌───────────────────┬───────────┬──────────────────────────────────┬──────────────────────────────┐
+  │ Score name        │ Data type │ Kind of evaluation               │ How                          │
+  ├───────────────────┼───────────┼──────────────────────────────────┼──────────────────────────────┤
+  │ answer_word_count │ NUMERIC   │ Rule-based (code)                │ score_current_trace          │
+  ├───────────────────┼───────────┼──────────────────────────────────┼──────────────────────────────┤
+  │ hallucination     │ BOOLEAN   │ LLM-as-judge (1 = hallucination) │ score_current_trace          │
+  ├───────────────────┼───────────┼──────────────────────────────────┼──────────────────────────────┤
+  │ user_feedback     │ BOOLEAN   │ Human feedback (1 = thumbs up)   │ create_score with a trace_id │
+  └───────────────────┴───────────┴──────────────────────────────────┴──────────────────────────────┘
+
+  All three are sent through the API from your code, so their source is API. The judge here runs in your script, not as a
+  Langfuse-managed evaluator.
+
+  One inconsistency to be aware of: hallucination = 1 is bad, while user_feedback = 1 is good. When you read the dashboards, the
+  two booleans point in opposite directions. Renaming the first to grounded, or inverting it, would avoid confusion.
+
+  Docs: https://langfuse.com/docs/observability/features/observation-types and
+  https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk.
+
+
+==========================================================================
+3. Trace vs observation in THIS project (QUESTIONS list)
+==========================================================================
+
+QUESTIONS = [
+    "What is your return policy?",
+    "What is your refund method?",
+    "What are your customer support hours?",
+    "Do you offer free shipping?",
+    "Where is my order #4521?",
+]
+
+results = [(q, *ask_bot(q)) for q in QUESTIONS]
+
+Trace = one question asked and answered.
+  Each call ask_bot(q) is decorated with @observe, so it creates exactly one
+  trace. The loop runs 5 times, so one run of the script gives 5 traces,
+  one per question. Each trace has its own trace_id. ask_bot returns it, and
+  collect_user_feedback uses it to attach thumbs up/down to the right trace.
+
+Observation = one step inside a trace.
+  Each trace for one question contains these observations:
+
+  Trace: "Where is my order #4521?"
+  `-- chatbot            type: span        ask_bot() as a whole (@observe)
+      |-- generation     type: generation  model call that answers the customer
+      `-- generation     type: generation  model call inside judge_hallucination()
+
+  - span "chatbot": the whole ask_bot() call. Holds duration and metadata
+    {"feature": "bot", "channel": "cli"}.
+  - generation 1: client.chat.completions.create(...) with
+    SHOPBOT_SYSTEM_PROMPT. Shows model, question, answer, tokens, cost.
+  - generation 2: the judge call. Shows JUDGE_PROMPT and the JSON reply.
+
+So 5 questions = 5 traces = 15 observations (3 per trace).
+
+Scores are attached to the trace, not to a single observation:
+  - answer_word_count  (NUMERIC)  set in ask_bot via score_current_trace
+  - hallucination      (BOOLEAN)  set in ask_bot via score_current_trace
+  - user_feedback      (BOOLEAN)  set later via create_score(trace_id=...)
+  Up to 3 scores per trace, so up to 15 scores per run.
+
+Quick rule:
+  trace       = one question + its answer (the whole request)
+  observation = a step inside it (the chatbot span, the 2 model calls)
+  score       = a rating of the trace (words, hallucination, thumbs)
